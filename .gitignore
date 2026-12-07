@@ -1,0 +1,80 @@
+# Environment variables and secrets
+.env*
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+secrets.json
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+venv/
+.venv/
+.venv*
+env/
+ENV/
+
+# Python build artifacts
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Testing and linting
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Machine learning models
+*.pkl
+*.joblib
+*.h5
+*.pt
+*.pth
+*.ubj
+models/
+checkpoints/
+
+# Financial datasets and cached API responses
+data/
+datasets/
+cache/
+*.parquet
+
+# Generated results
+outputs/
+results/
+reports/
+
+# Jupyter notebooks
+.ipynb_checkpoints/
+
+# Logs
+*.log
+logs/
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# IDE configuration
+.vscode/
+.idea/
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+/models*
+
+/fred_cache*
+fred_test_predictions.csv
+fred_training_data.csv
