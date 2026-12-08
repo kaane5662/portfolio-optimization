@@ -21,6 +21,10 @@ import {
   Compass,
   ArrowRight,
   Wallet,
+  Sparkles,
+  Newspaper,
+  Plus,
+  Bot,
 } from "lucide-react";
 import {
   AreaChart,
@@ -96,6 +100,15 @@ interface ForecastData {
 
 const PIE_COLORS = ["#38bdf8", "#818cf8", "#34d399", "#f472b6", "#fbbf24", "#a78bfa", "#2dd4bf"];
 
+const SENTIMENT_SECTORS = [
+  { id: "technology", label: "Technology" },
+  { id: "financials", label: "Financials" },
+  { id: "energy", label: "Energy" },
+  { id: "healthcare", label: "Healthcare" },
+  { id: "macroeconomics", label: "Macro" },
+  { id: "corporate_events", label: "Corporate Events" },
+];
+
 export default function HomePage() {
   const router = useRouter();
   const [portfolio, setPortfolio] = useState<PortfolioData | null>(null);
@@ -115,9 +128,23 @@ export default function HomePage() {
   const [investing, setInvesting] = useState(false);
   const [useGarchInvest, setUseGarchInvest] = useState(false);
   const [useArimaInvest, setUseArimaInvest] = useState(false);
+  const [useSentimentInvest, setUseSentimentInvest] = useState(false);
   const [calculatingInvest, setCalculatingInvest] = useState(false);
   const [investmentCalculation, setInvestmentCalculation] = useState<any>(null);
   const [investSuccess, setInvestSuccess] = useState<string | null>(null);
+
+  // AI Sentiment Recommendations state (toggled off until user activates)
+  const [aiScannerEnabled, setAiScannerEnabled] = useState(false);
+  const [scanningRecs, setScanningRecs] = useState(false);
+  const [aiRecommendations, setAiRecommendations] = useState<any>(null);
+  const [recLookbackDays, setRecLookbackDays] = useState(7);
+  const [recTopN, setRecTopN] = useState(7);
+  const [recCategories, setRecCategories] = useState<string[]>([
+    "technology",
+    "financials",
+    "macroeconomics",
+  ]);
+  const [recError, setRecError] = useState<string | null>(null);
 
   const [notification, setNotification] = useState<string | null>(null);
 
@@ -218,25 +245,112 @@ export default function HomePage() {
     }
   };
 
+  const toggleRecCategory = (catId: string) => {
+    setRecCategories((prev) =>
+      prev.includes(catId) ? prev.filter((c) => c !== catId) : [...prev, catId]
+    );
+  };
+
+  // Scan AI Ticker Recommendations using server/sentiment.py
+  const handleScanRecommendations = async (forceRefresh = false) => {
+    setScanningRecs(true);
+    setRecError(null);
+    try {
+      const res = await fetch("/api/portfolio/recommendations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          lookback_days: recLookbackDays,
+          top_n: recTopN,
+          min_sentiment: 0.2,
+          min_articles: 3,
+          categories: recCategories.length > 0 ? recCategories : null,
+          force_refresh: forceRefresh,
+        }),
+      });
+      if (!res.ok) {
+        const errJson = await res.json();
+        throw new Error(errJson.detail || "AI sentiment scan failed");
+      }
+      const data = await res.json();
+      setAiRecommendations(data);
+      showNotification(`AI discovered ${data.selected_tickers?.length || 0} bullish ticker opportunities!`);
+    } catch (err: any) {
+      console.error(err);
+      setRecError(err.message || "Failed to fetch AI sentiment recommendations");
+    } finally {
+      setScanningRecs(false);
+    }
+  };
+
+  // Apply AI recommendations into user's Black-Litterman views & persist via /api/portfolio/views
+  const handleApplyAiToViews = async (assetsToApply: Array<{ ticker: string; suggested_view: number; suggested_confidence: number }>) => {
+    const mergedViews = { ...views };
+    const mergedConf = { ...confidence };
+    for (const a of assetsToApply) {
+      mergedViews[a.ticker] = a.suggested_view;
+      mergedConf[a.ticker] = a.suggested_confidence;
+    }
+    setViews(mergedViews);
+    setConfidence(mergedConf);
+    setSavingViews(true);
+    try {
+      const res = await fetch("/api/portfolio/views", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          views: mergedViews,
+          confidence: mergedConf,
+          min_alloc: minAlloc,
+        }),
+      });
+      if (!res.ok) throw new Error("Failed to apply AI picks into Black-Litterman MVO");
+      const data = await res.json();
+      setOptimizationResult(data);
+      showNotification(`Integrated ${assetsToApply.length} AI sentiment pick(s) into Black-Litterman MVO!`);
+      await fetchPortfolio();
+    } catch (err: any) {
+      alert(err.message || "Error integrating AI views");
+    } finally {
+      setSavingViews(false);
+    }
+  };
+
   // Calculate investment allocation without executing
   const handleCalculateInvestment = async () => {
     setCalculatingInvest(true);
     try {
+      const payload: Record<string, any> = {
+        use_garch: useGarchInvest,
+        use_arima: useArimaInvest,
+      };
+      if (useSentimentInvest) {
+        payload.use_sentiment = true;
+        payload.sentiment_lookback_days = recLookbackDays;
+        payload.sentiment_top_n = recTopN;
+        if (recCategories.length > 0) {
+          payload.sentiment_categories = recCategories;
+        }
+      }
+
       const res = await fetch("/api/portfolio/calculate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          use_garch: useGarchInvest,
-          use_arima: useArimaInvest,
-        }),
+        body: JSON.stringify(payload),
       });
-      if (!res.ok) throw new Error("Investment calculation failed");
+      if (!res.ok) {
+        const errJson = await res.json();
+        throw new Error(errJson.detail || "Investment calculation failed");
+      }
       const data = await res.json();
       setInvestmentCalculation(data);
+      if (data.sentiment_report) {
+        setAiRecommendations(data.sentiment_report);
+      }
       showNotification(
         `Investment allocation calculated using ${
           useArimaInvest ? "ARIMA(1,0,1)" : "historical"
-        } expected returns!`
+        } expected returns${useSentimentInvest ? " + AI Sentiment Picks" : ""}!`
       );
     } catch (err: any) {
       alert(err.message || "Calculation failed");
@@ -250,22 +364,36 @@ export default function HomePage() {
     setInvesting(true);
     setInvestSuccess(null);
     try {
+      const payload: Record<string, any> = {
+        use_garch: useGarchInvest,
+        use_arima: useArimaInvest,
+      };
+      if (useSentimentInvest) {
+        payload.use_sentiment = true;
+        payload.sentiment_lookback_days = recLookbackDays;
+        payload.sentiment_top_n = recTopN;
+        if (recCategories.length > 0) {
+          payload.sentiment_categories = recCategories;
+        }
+      }
+
       const res = await fetch("/api/portfolio/invest", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          use_garch: useGarchInvest,
-          use_arima: useArimaInvest,
-        }),
+        body: JSON.stringify(payload),
       });
-      if (!res.ok) throw new Error("Investment failed");
+      if (!res.ok) {
+        const errJson = await res.json();
+        throw new Error(errJson.detail || "Investment failed");
+      }
       const result = await res.json();
       const tags: string[] = [];
       if (result.use_garch) tags.push("GARCH Cov");
       if (result.use_arima) tags.push("ARIMA Returns");
+      if (result.use_sentiment) tags.push("AI Sentiment Picks");
       const tagStr = tags.length > 0 ? ` (${tags.join(" + ")})` : "";
       setInvestSuccess(
-        `Invested $${result.invested_today} across ${result.executed_transactions?.length || 0} ETFs!${tagStr}`
+        `Invested $${result.invested_today} across ${result.executed_transactions?.length || 0} assets!${tagStr}`
       );
       showNotification("Daily investment executed based on Black-Litterman MVO allocation!");
       await fetchPortfolio();
@@ -345,6 +473,13 @@ export default function HomePage() {
 
           {/* Links */}
           <div className="flex items-center gap-3">
+            <Link
+              href="/agent"
+              className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/40 text-cyan-300 text-xs font-semibold transition"
+            >
+              <Bot className="w-4 h-4" />
+              AI Agent
+            </Link>
             <Link
               href="/backtest"
               className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 text-indigo-300 text-xs font-semibold transition"
@@ -640,10 +775,11 @@ export default function HomePage() {
               {/* Investment Calculation Breakdown Display */}
               {investmentCalculation && (
                 <div className="mt-4 p-4 rounded-xl bg-slate-950/80 border border-slate-800 text-xs font-mono animate-fade-in">
-                  <div className="flex items-center justify-between mb-3 border-b border-slate-800 pb-2">
+                  <div className="flex items-center justify-between mb-3 border-b border-slate-800 pb-2 flex-wrap gap-2">
                     <span className="font-bold text-white uppercase flex items-center gap-2">
                       <TrendingUp className="w-4 h-4 text-amber-400" />
-                      Investment Calculation ({investmentCalculation.use_arima ? "ARIMA(1,0,1)" : "Historical"} • Budget: ${investmentCalculation.budget})
+                      Investment Calculation ({investmentCalculation.use_arima ? "ARIMA(1,0,1)" : "Historical"}
+                      {investmentCalculation.use_sentiment ? " + AI Sentiment" : ""} • Budget: ${investmentCalculation.budget})
                     </span>
                     <div className="flex items-center gap-3 text-[11px]">
                       <span className="text-slate-400">
@@ -670,7 +806,16 @@ export default function HomePage() {
                       <tbody className="divide-y divide-slate-800/40">
                         {investmentCalculation.allocations.map((a: any) => (
                           <tr key={a.ticker} className="hover:bg-slate-900/40">
-                            <td className="py-1.5 px-2 font-bold text-white">{a.ticker}</td>
+                            <td className="py-1.5 px-2 font-bold text-white">
+                              <Link href={`/etfs/${a.ticker}`} className="hover:text-cyan-400 transition">
+                                {a.ticker}
+                              </Link>
+                              {a.ai_recommended && (
+                                <span className="ml-1.5 px-1 py-0.2 rounded bg-emerald-950 text-emerald-300 text-[8px] border border-emerald-800">
+                                  AI PICK
+                                </span>
+                              )}
+                            </td>
                             <td className="py-1.5 px-2">${a.current_price.toFixed(2)}</td>
                             <td className="py-1.5 px-2 font-bold text-cyan-300">{(a.allocated_weight * 100).toFixed(1)}%</td>
                             <td className="py-1.5 px-2">${a.allocated_dollar.toFixed(2)}</td>
@@ -694,6 +839,17 @@ export default function HomePage() {
             <div className="mt-5 pt-4 border-t border-slate-800 flex flex-col gap-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => setUseSentimentInvest(!useSentimentInvest)}
+                    className={`px-2.5 py-1 rounded text-[11px] font-mono font-bold transition border cursor-pointer ${
+                      useSentimentInvest
+                        ? "bg-emerald-950 text-emerald-300 border-emerald-700 shadow-sm"
+                        : "bg-slate-950 text-slate-400 border-slate-800 hover:text-white"
+                    }`}
+                  >
+                    {useSentimentInvest ? "✓ AI Sentiment Picks" : "+ AI Sentiment Picks"}
+                  </button>
                   <button
                     type="button"
                     onClick={() => setUseArimaInvest(!useArimaInvest)}
@@ -740,6 +896,189 @@ export default function HomePage() {
               </div>
             </div>
           </div>
+        </section>
+
+        {/* AI Ticker Recommendations Panel (sentiment.py - Toggleable) */}
+        <section className="p-6 rounded-2xl bg-slate-900/80 border border-slate-800 shadow-md flex flex-col gap-4">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold text-white flex items-center gap-2">
+                <Sparkles className="w-5 h-5 text-emerald-400" />
+                AI Opportunity Scanner &amp; Ticker Recommendations
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Discover bullish stock opportunities from market news using AI sentiment analysis (<code className="text-emerald-300">sentiment.py</code>) and feed them into your Black-Litterman portfolio.
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setAiScannerEnabled(!aiScannerEnabled)}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer border ${
+                  aiScannerEnabled
+                    ? "bg-emerald-500 hover:bg-emerald-400 text-slate-950 border-emerald-400 shadow-lg shadow-emerald-500/20"
+                    : "bg-slate-950 hover:bg-slate-800 text-slate-300 border-slate-700"
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                {aiScannerEnabled ? "AI Scanner Enabled" : "Enable AI Ticker Scanner"}
+              </button>
+            </div>
+          </div>
+
+          {aiScannerEnabled && (
+            <div className="flex flex-col gap-4 pt-3 border-t border-slate-800 animate-fade-in">
+              <div className="flex flex-wrap items-center justify-between gap-3 text-xs font-mono">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-slate-400 mr-1">Sectors:</span>
+                  {SENTIMENT_SECTORS.map((cat) => (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => toggleRecCategory(cat.id)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] border transition cursor-pointer ${
+                        recCategories.includes(cat.id)
+                          ? "bg-emerald-950 text-emerald-300 border-emerald-700"
+                          : "bg-slate-950 text-slate-400 border-slate-800 hover:text-white"
+                      }`}
+                    >
+                      {cat.label}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => setRecCategories([])}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] border transition cursor-pointer ${
+                      recCategories.length === 0
+                        ? "bg-emerald-600 text-white border-emerald-400"
+                        : "bg-slate-950 text-slate-400 border-slate-800 hover:text-white"
+                    }`}
+                  >
+                    All Sectors
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <select
+                    value={recLookbackDays}
+                    onChange={(e) => setRecLookbackDays(parseInt(e.target.value, 10))}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white text-xs"
+                  >
+                    <option value={3}>3d Window</option>
+                    <option value={7}>7d Window</option>
+                    <option value={14}>14d Window</option>
+                  </select>
+                  <select
+                    value={recTopN}
+                    onChange={(e) => setRecTopN(parseInt(e.target.value, 10))}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white text-xs"
+                  >
+                    <option value={5}>Top 5</option>
+                    <option value={7}>Top 7</option>
+                    <option value={10}>Top 10</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => handleScanRecommendations(false)}
+                    disabled={scanningRecs}
+                    className="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold transition flex items-center gap-1.5 cursor-pointer shadow-lg shadow-emerald-600/20"
+                  >
+                    <Newspaper className={`w-3.5 h-3.5 ${scanningRecs ? "animate-pulse" : ""}`} />
+                    {scanningRecs ? "Scanning Market News..." : "Scan AI Stock Picks"}
+                  </button>
+                </div>
+              </div>
+
+              {recError && (
+                <div className="p-3 rounded-xl bg-rose-950/70 border border-rose-800 text-rose-300 text-xs font-mono">
+                  {recError}
+                </div>
+              )}
+
+              {aiRecommendations && (
+                <div className="flex flex-col gap-3 p-4 rounded-xl bg-slate-950/80 border border-slate-800 text-xs font-mono">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800">
+                    <span className="text-slate-300">
+                      Analyzed <b className="text-emerald-300">{aiRecommendations.headlines_processed}</b> headlines ({aiRecommendations.start_date} → {aiRecommendations.end_date}) • Discovered <b className="text-cyan-300">{aiRecommendations.tickers_discovered}</b> tickers
+                    </span>
+                    {aiRecommendations.selected_assets?.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => handleApplyAiToViews(aiRecommendations.selected_assets)}
+                        disabled={savingViews}
+                        className="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold transition flex items-center gap-1 cursor-pointer"
+                      >
+                        <Plus className="w-3 h-3" />
+                        Apply All Picks to Black-Litterman Views
+                      </button>
+                    )}
+                  </div>
+
+                  {aiRecommendations.selected_assets?.length > 0 ? (
+                    <div className="overflow-x-auto max-h-64">
+                      <table className="w-full text-left text-xs">
+                        <thead className="text-slate-400 uppercase text-[10px] border-b border-slate-800">
+                          <tr>
+                            <th className="py-2 px-2.5">Ticker</th>
+                            <th className="py-2 px-2.5">Company</th>
+                            <th className="py-2 px-2.5">Price</th>
+                            <th className="py-2 px-2.5">Sentiment</th>
+                            <th className="py-2 px-2.5">Bullish %</th>
+                            <th className="py-2 px-2.5">Confidence</th>
+                            <th className="py-2 px-2.5">Mentions</th>
+                            <th className="py-2 px-2.5">Suggested View</th>
+                            <th className="py-2 px-2.5 text-right">Action</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800/60">
+                          {aiRecommendations.selected_assets.map((item: any) => (
+                            <tr key={item.ticker} className="hover:bg-slate-900/50">
+                              <td className="py-2 px-2.5 font-bold text-emerald-300">
+                                <Link href={`/etfs/${item.ticker}`} className="hover:underline">
+                                  {item.ticker}
+                                </Link>
+                              </td>
+                              <td className="py-2 px-2.5 text-slate-300">{item.company_name}</td>
+                              <td className="py-2 px-2.5 text-white">
+                                {item.current_price != null ? `$${item.current_price.toFixed(2)}` : "N/A"}
+                              </td>
+                              <td className="py-2 px-2.5 font-bold text-emerald-400">
+                                +{item.sentiment.toFixed(2)}
+                              </td>
+                              <td className="py-2 px-2.5 text-cyan-300">
+                                {(item.bullish_ratio * 100).toFixed(0)}%
+                              </td>
+                              <td className="py-2 px-2.5 text-indigo-300">
+                                {(item.avg_confidence * 100).toFixed(0)}%
+                              </td>
+                              <td className="py-2 px-2.5 text-slate-400">{item.news_volume}</td>
+                              <td className="py-2 px-2.5 font-bold text-white">
+                                +{(item.suggested_view * 100).toFixed(1)}%
+                              </td>
+                              <td className="py-2 px-2.5 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() => handleApplyAiToViews([item])}
+                                  className="px-2 py-1 rounded bg-slate-800 hover:bg-indigo-600 text-slate-200 hover:text-white text-[10px] font-bold transition cursor-pointer"
+                                >
+                                  + Add to Views
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <div className="py-4 text-center text-slate-400">
+                      No tickers met the minimum sentiment threshold for this scan window. Try expanding sectors or lookback window.
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </section>
       </main>
     </div>

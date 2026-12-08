@@ -19,13 +19,17 @@ if _root_dir not in sys.path:
 
 import logging
 from contextlib import asynccontextmanager
+from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+
+load_dotenv(os.path.join(_server_dir, ".env"))
 
 from server.db.database import init_db
 from server.routers.portfolio import router as portfolio_router
 from server.routers.etfs import router as etfs_router
 from server.routers.backtest import router as backtest_router
+from server.routers.agent import router as agent_router
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("quant_api")
@@ -60,6 +64,7 @@ app.add_middleware(
 app.include_router(portfolio_router)
 app.include_router(etfs_router)
 app.include_router(backtest_router)
+app.include_router(agent_router)
 
 
 @app.get("/api/health")

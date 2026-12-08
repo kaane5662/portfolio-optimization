@@ -19,6 +19,8 @@ import {
   Search,
   Plus,
   X,
+  Sparkles,
+  Bot,
 } from "lucide-react";
 import {
   LineChart,
@@ -47,8 +49,38 @@ interface BacktestSummary {
   total_trading_days: number;
   use_garch?: boolean;
   use_arima?: boolean;
+  use_sentiment?: boolean;
   benchmark_final_value: number;
   benchmark_return_pct: number;
+}
+
+interface SentimentAsset {
+  ticker: string;
+  company_name: string;
+  sentiment: number;
+  bullish_ratio: number;
+  avg_confidence: number;
+  avg_relevance: number;
+  news_volume: number;
+  source_count: number;
+  suggested_view: number;
+  suggested_confidence: number;
+}
+
+interface SentimentReport {
+  start_date: string;
+  end_date: string;
+  headlines_processed: number;
+  tickers_discovered: number;
+  selected_tickers: string[];
+  selected_assets: SentimentAsset[];
+  rebalance_scans?: Array<{
+    rebalance_date: string;
+    news_window: string;
+    headlines_processed: number;
+    tickers_discovered: number;
+    ai_tickers_merged: string[];
+  }>;
 }
 
 interface EquityPoint {
@@ -61,6 +93,8 @@ interface EquityPoint {
 
 interface BacktestResponse {
   settings: any;
+  tickers_used?: string[];
+  sentiment_report?: SentimentReport | null;
   summary: BacktestSummary;
   equity_curve: EquityPoint[];
   rebalance_log: Array<{
@@ -68,10 +102,27 @@ interface BacktestResponse {
     weights: Record<string, number>;
     portfolio_value: number;
     capital_invested: number;
+    ai_tickers_merged?: string[];
   }>;
 }
 
 const INITIAL_TICKERS = ["SPY", "QQQ", "TLT", "GLD", "AAPL", "MSFT", "NVDA", "AMZN"];
+const SENTIMENT_CATEGORIES = [
+  { id: "technology", label: "Technology" },
+  { id: "financials", label: "Financials" },
+  { id: "energy", label: "Energy" },
+  { id: "healthcare", label: "Healthcare" },
+  { id: "consumer_discretionary", label: "Consumer Disc." },
+  { id: "consumer_staples", label: "Consumer Staples" },
+  { id: "industrials", label: "Industrials" },
+  { id: "real_estate", label: "Real Estate" },
+  { id: "utilities", label: "Utilities" },
+  { id: "materials", label: "Materials" },
+  { id: "communication_services", label: "Comm. Services" },
+  { id: "macroeconomics", label: "Macroeconomics" },
+  { id: "geopolitics", label: "Geopolitics" },
+  { id: "corporate_events", label: "Corporate Events" },
+];
 
 export default function BacktestPage() {
   // Page Settings (NOT user config)
@@ -115,6 +166,15 @@ export default function BacktestPage() {
   const [minAlloc, setMinAlloc] = useState(0.05);
   const [useGarch, setUseGarch] = useState(false);
   const [useArima, setUseArima] = useState(false);
+
+  // AI Sentiment Ticker Selection state (toggle + Top K stocks & Categories only)
+  const [useSentiment, setUseSentiment] = useState(false);
+  const [sentimentTopN, setSentimentTopN] = useState(5);
+  const [sentimentCategories, setSentimentCategories] = useState<string[]>([
+    "technology",
+    "financials",
+    "macroeconomics",
+  ]);
 
   // Search effect querying /api/etfs/search
   useEffect(() => {
@@ -195,6 +255,12 @@ export default function BacktestPage() {
     }
   };
 
+  const toggleSentimentCategory = (catId: string) => {
+    setSentimentCategories((prev) =>
+      prev.includes(catId) ? prev.filter((c) => c !== catId) : [...prev, catId]
+    );
+  };
+
   // Results state
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<BacktestResponse | null>(null);
@@ -204,24 +270,33 @@ export default function BacktestPage() {
     setRunning(true);
     setError(null);
     try {
+      const payload: Record<string, any> = {
+        start_date: startDate,
+        end_date: endDate,
+        trading_period: tradingPeriod,
+        initial_value: initialValue,
+        budget: budget,
+        strategy: strategy,
+        tickers: selectedTickers,
+        views: views,
+        confidence: confidence,
+        min_alloc: minAlloc,
+        max_alloc: 0.40,
+        use_garch: useGarch,
+        use_arima: useArima,
+      };
+      if (useSentiment) {
+        payload.use_sentiment = true;
+        payload.sentiment_top_n = sentimentTopN;
+        if (sentimentCategories.length > 0) {
+          payload.sentiment_categories = sentimentCategories;
+        }
+      }
+
       const res = await fetch("/api/backtest", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          start_date: startDate,
-          end_date: endDate,
-          trading_period: tradingPeriod,
-          initial_value: initialValue,
-          budget: budget,
-          strategy: strategy,
-          tickers: selectedTickers,
-          views: views,
-          confidence: confidence,
-          min_alloc: minAlloc,
-          max_alloc: 0.40,
-          use_garch: useGarch,
-          use_arima: useArima,
-        }),
+        body: JSON.stringify(payload),
       });
 
       if (!res.ok) {
@@ -239,8 +314,79 @@ export default function BacktestPage() {
     }
   };
 
-  // Run automatically on first mount
+  // Apply Agent-generated setup blueprint if navigated with ?prefill=agent, otherwise run default on mount
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("prefill") === "agent") {
+      const raw = localStorage.getItem("aq_backtest_prefill");
+      if (raw) {
+        try {
+          const cfg = JSON.parse(raw);
+          if (cfg.start_date) setStartDate(cfg.start_date);
+          if (cfg.end_date) setEndDate(cfg.end_date);
+          if (cfg.trading_period === "daily" || cfg.trading_period === "monthly") {
+            setTradingPeriod(cfg.trading_period);
+          }
+          if (typeof cfg.initial_value === "number") setInitialValue(cfg.initial_value);
+          if (typeof cfg.budget === "number") setBudget(cfg.budget);
+          if (cfg.strategy) setStrategy(cfg.strategy);
+          if (Array.isArray(cfg.tickers) && cfg.tickers.length >= 2) {
+            setSelectedTickers(cfg.tickers);
+            setAvailableTickers((prev) => Array.from(new Set([...prev, ...cfg.tickers])));
+          }
+          if (cfg.views) setViews((prev) => ({ ...prev, ...cfg.views }));
+          if (cfg.confidence) setConfidence((prev) => ({ ...prev, ...cfg.confidence }));
+          if (typeof cfg.min_alloc === "number") setMinAlloc(cfg.min_alloc);
+          if (typeof cfg.use_garch === "boolean") setUseGarch(cfg.use_garch);
+          if (typeof cfg.use_arima === "boolean") setUseArima(cfg.use_arima);
+          if (typeof cfg.use_sentiment === "boolean") setUseSentiment(cfg.use_sentiment);
+          if (typeof cfg.sentiment_top_n === "number") setSentimentTopN(cfg.sentiment_top_n);
+          if (Array.isArray(cfg.sentiment_categories)) setSentimentCategories(cfg.sentiment_categories);
+          localStorage.removeItem("aq_backtest_prefill");
+
+          // Execute directly using the prefilled payload so first render reflects agent config
+          (async () => {
+            setRunning(true);
+            setError(null);
+            try {
+              const res = await fetch("/api/backtest", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  start_date: cfg.start_date,
+                  end_date: cfg.end_date,
+                  trading_period: cfg.trading_period,
+                  initial_value: cfg.initial_value,
+                  budget: cfg.budget,
+                  strategy: cfg.strategy,
+                  tickers: cfg.tickers,
+                  views: cfg.views,
+                  confidence: cfg.confidence,
+                  min_alloc: cfg.min_alloc ?? 0.05,
+                  max_alloc: cfg.max_alloc ?? 0.40,
+                  use_garch: Boolean(cfg.use_garch),
+                  use_arima: Boolean(cfg.use_arima),
+                  use_sentiment: Boolean(cfg.use_sentiment),
+                  sentiment_top_n: cfg.sentiment_top_n ?? 5,
+                  sentiment_categories: cfg.sentiment_categories ?? null,
+                }),
+              });
+              if (res.ok) {
+                const json: BacktestResponse = await res.json();
+                setResult(json);
+              }
+            } catch (e) {
+              console.error("Prefilled backtest failed:", e);
+            } finally {
+              setRunning(false);
+            }
+          })();
+          return;
+        } catch (err) {
+          console.error("Failed parsing aq_backtest_prefill:", err);
+        }
+      }
+    }
     runBacktest();
   }, []);
 
@@ -266,14 +412,23 @@ export default function BacktestPage() {
             </div>
           </div>
 
-          <button
-            onClick={runBacktest}
-            disabled={running}
-            className="flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold shadow-lg shadow-indigo-600/30 transition cursor-pointer"
-          >
-            <Play className={`w-3.5 h-3.5 ${running ? "animate-spin" : ""}`} />
-            {running ? "Simulating..." : "Run Backtest"}
-          </button>
+          <div className="flex items-center gap-3">
+            <Link
+              href="/agent"
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/40 text-cyan-300 text-xs font-semibold transition"
+            >
+              <Bot className="w-4 h-4" />
+              AI Agent
+            </Link>
+            <button
+              onClick={runBacktest}
+              disabled={running}
+              className="flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold shadow-lg shadow-indigo-600/30 transition cursor-pointer"
+            >
+              <Play className={`w-3.5 h-3.5 ${running ? "animate-spin" : ""}`} />
+              {running ? "Simulating..." : "Run Backtest"}
+            </button>
+          </div>
         </div>
       </header>
 
@@ -489,8 +644,8 @@ export default function BacktestPage() {
             </div>
           </div>
 
-          {/* Dynamic Advanced Forecasting Models (GARCH & ARIMA) */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* Dynamic Advanced Forecasting Models (GARCH, ARIMA & AI Sentiment) */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
             {/* GARCH Conditional Volatility Toggle */}
             <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800 flex flex-col justify-between gap-4">
               <div className="flex items-start gap-3">
@@ -588,7 +743,109 @@ export default function BacktestPage() {
                 </button>
               </div>
             </div>
+
+            {/* AI Sentiment Ticker Selector Toggle (sentiment.py) */}
+            <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800 flex flex-col justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <div
+                  className={`p-2 rounded-lg shrink-0 ${
+                    useSentiment
+                      ? "bg-emerald-500/20 text-emerald-400 border border-emerald-500/40"
+                      : "bg-slate-800 text-slate-400"
+                  }`}
+                >
+                  <Sparkles className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-xs font-bold text-white uppercase tracking-wider">
+                      AI Sentiment Rebalance Picks
+                    </span>
+                    <span
+                      className={`text-[9px] px-2 py-0.5 rounded font-mono font-bold ${
+                        useSentiment
+                          ? "bg-emerald-950 text-emerald-300 border border-emerald-800"
+                          : "bg-slate-900 text-slate-400 border border-slate-800"
+                      }`}
+                    >
+                      {useSentiment ? "FIXED + AI MERGED" : "FIXED PORTFOLIO ONLY"}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Scan market news during each {tradingPeriod} rebalance (<code className="text-emerald-300">sentiment.py</code>) and merge top {sentimentTopN} stocks with the fixed portfolio.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end">
+                <button
+                  type="button"
+                  onClick={() => setUseSentiment(!useSentiment)}
+                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
+                    useSentiment
+                      ? "bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-lg shadow-emerald-500/20"
+                      : "bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700"
+                  }`}
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  {useSentiment ? "Disable AI Sentiment" : "Enable AI Sentiment"}
+                </button>
+              </div>
+            </div>
           </div>
+
+          {/* AI Sentiment Options: Top K Stocks & Categories Only */}
+          {useSentiment && (
+            <div className="p-4 rounded-xl bg-slate-950/80 border border-emerald-900/50 flex flex-col gap-3 text-xs font-mono">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-emerald-400" />
+                  <span className="font-bold text-white uppercase">AI Sentiment Options</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <label className="text-slate-400 text-[11px]">Top K Stocks:</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={15}
+                    value={sentimentTopN}
+                    onChange={(e) => setSentimentTopN(Math.max(1, Math.min(15, parseInt(e.target.value, 10) || 5)))}
+                    className="w-16 px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 text-white text-[11px] text-center"
+                  />
+                </div>
+              </div>
+
+              {/* Categories Chips */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[10px] text-slate-400 mr-1">Categories:</span>
+                {SENTIMENT_CATEGORIES.map((cat) => (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => toggleSentimentCategory(cat.id)}
+                    className={`px-2 py-0.5 rounded text-[10px] border transition cursor-pointer ${
+                      sentimentCategories.includes(cat.id)
+                        ? "bg-emerald-950 text-emerald-300 border-emerald-700"
+                        : "bg-slate-900 text-slate-400 border-slate-800 hover:text-white"
+                    }`}
+                  >
+                    {cat.label}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setSentimentCategories([])}
+                  className={`px-2 py-0.5 rounded text-[10px] border transition cursor-pointer ${
+                    sentimentCategories.length === 0
+                      ? "bg-emerald-600 text-white border-emerald-400"
+                      : "bg-slate-900 text-slate-400 border-slate-800 hover:text-white"
+                  }`}
+                >
+                  All Categories
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Page-Specific Black-Litterman Views Matrix */}
           {strategy === "black_litterman" && (
@@ -681,11 +938,78 @@ export default function BacktestPage() {
                     ? "ARIMA(1,0,1) Forecast"
                     : "Historical EMA"}
                 </span>
+                <span className="text-slate-600">•</span>
+                <span className="text-slate-400">Tickers:</span>
+                <span
+                  className={`px-2 py-0.5 rounded font-bold ${
+                    result.settings.use_sentiment
+                      ? "bg-emerald-950 text-emerald-300 border border-emerald-800"
+                      : "bg-slate-800 text-slate-300 border border-slate-700"
+                  }`}
+                >
+                  {result.settings.use_sentiment
+                    ? `Fixed + AI Merged (${result.tickers_used?.length || 0})`
+                    : `Fixed (${result.tickers_used?.length || selectedTickers.length})`}
+                </span>
               </div>
               <div className="text-slate-400">
                 Rebalance: <span className="text-white font-bold capitalize">{result.settings.trading_period}</span> • Trading Days: <span className="text-white font-bold">{result.summary.total_trading_days}</span>
               </div>
             </div>
+
+            {/* AI Sentiment Discovery Report Results */}
+            {result.sentiment_report && (
+              <section className="p-5 rounded-2xl bg-slate-900/80 border border-emerald-900/60 shadow-md flex flex-col gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="w-4 h-4 text-emerald-400" />
+                    <h3 className="text-xs font-bold text-white uppercase tracking-wider">
+                      AI Sentiment Merged Opportunities Across Rebalances ({result.sentiment_report.selected_tickers.length} Unique AI Stocks)
+                    </h3>
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-400">
+                    Rebalances Scanned:{" "}
+                    <span className="text-white font-bold">{result.sentiment_report.rebalance_scans?.length || 0}</span> • Headlines:{" "}
+                    <span className="text-emerald-300 font-bold">{result.sentiment_report.headlines_processed}</span>
+                  </div>
+                </div>
+
+                {result.sentiment_report.selected_assets.length > 0 && (
+                  <div className="overflow-x-auto max-h-56">
+                    <table className="w-full text-left text-xs font-mono">
+                      <thead className="bg-slate-950 text-slate-400 uppercase text-[10px] border-b border-slate-800">
+                        <tr>
+                          <th className="py-2 px-3">Ticker</th>
+                          <th className="py-2 px-3">Company</th>
+                          <th className="py-2 px-3">Sentiment</th>
+                          <th className="py-2 px-3">Bullish %</th>
+                          <th className="py-2 px-3">Confidence</th>
+                          <th className="py-2 px-3">News Vol</th>
+                          <th className="py-2 px-3">BL View</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/60">
+                        {result.sentiment_report.selected_assets.map((asset) => (
+                          <tr key={asset.ticker} className="hover:bg-slate-800/30">
+                            <td className="py-2 px-3 font-bold text-emerald-300">
+                              <Link href={`/etfs/${asset.ticker}`} className="hover:underline">
+                                {asset.ticker}
+                              </Link>
+                            </td>
+                            <td className="py-2 px-3 text-slate-300">{asset.company_name}</td>
+                            <td className="py-2 px-3 font-bold text-emerald-400">+{asset.sentiment.toFixed(2)}</td>
+                            <td className="py-2 px-3 text-cyan-300">{(asset.bullish_ratio * 100).toFixed(0)}%</td>
+                            <td className="py-2 px-3 text-indigo-300">{(asset.avg_confidence * 100).toFixed(0)}%</td>
+                            <td className="py-2 px-3 text-slate-400">{asset.news_volume}</td>
+                            <td className="py-2 px-3 font-bold text-white">+{(asset.suggested_view * 100).toFixed(1)}%</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+            )}
 
             {/* Metric Summary Cards */}
             <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-3">
@@ -856,11 +1180,22 @@ export default function BacktestPage() {
                         <td className="py-2.5 px-3 text-slate-300">${r.capital_invested.toLocaleString()}</td>
                         <td className="py-2.5 px-3">
                           <div className="flex flex-wrap gap-1.5">
-                            {Object.entries(r.weights).map(([t, w]) => (
-                              <span key={t} className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-[10px]">
-                                {t}: <b>{(w * 100).toFixed(1)}%</b>
-                              </span>
-                            ))}
+                            {Object.entries(r.weights).map(([t, w]) => {
+                              const isAiMerged = r.ai_tickers_merged?.includes(t);
+                              return (
+                                <span
+                                  key={t}
+                                  className={`px-1.5 py-0.5 rounded border text-[10px] ${
+                                    isAiMerged
+                                      ? "bg-emerald-950/70 border-emerald-800 text-emerald-300"
+                                      : "bg-slate-950 border-slate-800 text-slate-200"
+                                  }`}
+                                >
+                                  {t}: <b>{(w * 100).toFixed(1)}%</b>
+                                  {isAiMerged && <span className="ml-1 text-[8px] text-emerald-400">AI</span>}
+                                </span>
+                              );
+                            })}
                           </div>
                         </td>
                       </tr>
